@@ -5,6 +5,7 @@ import io
 import zipfile
 os.environ['DATABASE_PATH']=os.path.join(tempfile.gettempdir(),'researchpulse_test.db')
 os.environ['AUTH_REQUIRED']='false'
+os.environ['SYNC_SCHEDULER_ENABLED']='false'
 from fastapi.testclient import TestClient
 from app.main import app
 from app.services import auth, db, scopus, service, scholar, vfstr_authors, vfstr_cse_metrics
@@ -70,11 +71,35 @@ def test_profile_edits_and_monthly_history_are_exposed(tmp_path, monkeypatch):
     assert update.json()['research_interests']==['Networks','Data Mining']
     assert update.json()['photo_url']=='https://example.org/faculty.png'
     assert monthly.status_code==200
-    current_month=datetime.now(timezone.utc).strftime('%Y-%m')
+    current=datetime.now(timezone.utc).replace(day=1)
+    current_month=current.strftime('%Y-%m')
+    end_index=current.year*12+(current.month-1)+11
+    end_month=f'{end_index//12}-{end_index%12+1:02d}'
     assert monthly.json()['start_month']==current_month
+    assert monthly.json()['end_month']==end_month
     assert monthly.json()['periods']==12
     assert len(monthly.json()['months'])==12
     assert monthly.json()['months'][0]['month']==current_month
+    assert monthly.json()['months'][-1]['month']==end_month
+
+
+def test_monthly_history_marks_only_months_with_captured_metrics(tmp_path, monkeypatch):
+    monkeypatch.setattr(db.settings,'database_path',str(tmp_path/'monthly-history.db'))
+    db.init_db()
+    db.upsert_faculty({'id':'history-faculty','name':'History Faculty','institution':'VFSTR'})
+    db.upsert_metric_snapshot('history-faculty',{
+        'source':'vfstr_cse_dataset','snapshot_date':'2026-04',
+        'google_scholar_citations':48,'scopus_citations':36,
+    })
+    db.add_metric('history-faculty',{
+        'source':'google_scholar','citations':52,'h_index':3,'i10_index':1,
+        'captured_at':'2026-10-15T00:00:00+00:00','status':'ok',
+    })
+
+    months=db.monthly_metric_history('history-faculty',start_month='2026-04',periods=8)
+
+    assert [month['month'] for month in months if month['available']]==['2026-04','2026-10']
+
 
 def test_health():
     db.init_db()
@@ -374,7 +399,7 @@ def test_official_directory_refresh_route_reports_source_and_total(directory_db,
 
 
 def test_official_vfstr_provider_parses_published_card_fields():
-    html='''<div class="faculty-card"><div class="img-11"><img class="faculty-img" src="../../Facultyprofiles/uploads/163/profilepic163.png"></div><p class="aboutus-div-56">dr . k.v. krishna kishore</p><div class="faculty-details"><p class="faculty-branch">PROFESSOR (CSE)</p><p class="faculty-interest">Machine Learning<br>Neural Networks<br></p></div></div>'''
+    html='''<div class="faculty-card"><div class="img-11"><img class="faculty-img" src="../../Facultyprofiles/uploads/163/profilepic163.png"></div><p class="aboutus-div-56">dr . k.v. krishna kishore</p><div class="faculty-details"><p class="faculty-branch">PROFESSOR (CSE)</p><p class="faculty-interest">Email: kishore@vignan.ac.in</p><p class="faculty-interest">Machine Learning<br>Neural Networks<br></p></div></div>'''
 
     class Response:
         text=html
@@ -394,6 +419,20 @@ def test_official_vfstr_provider_parses_published_card_fields():
     assert records[0]['photo_url']=='https://vignan.ac.in/Facultyprofiles/uploads/163/profilepic163.png'
     assert records[0]['verified'] is True
     assert records[0]['source_url']==vfstr_authors.OFFICIAL_CSE_URL
+
+
+def test_database_migrates_legacy_vfstr_source_url_without_deleting_author(directory_db):
+    author_id=vfstr_authors.upsert_verified_author(verified_directory_test_record(
+        'Legacy Source Faculty',
+        source='Official VFSTR CSE faculty directory',
+        source_url='https://vignan.ac.in/newvignan/departments/deptpeople.php?deptid=sch3_dept1&deptnm=CSE&school=sch3',
+    ))
+
+    directory_db.init_db()
+
+    author=directory_db.vfstr_author(author_id)
+    assert author['name']=='Legacy Source Faculty'
+    assert author['source_url']==vfstr_authors.OFFICIAL_CSE_URL
 
 
 def test_verified_directory_author_opens_existing_profile_with_metrics_unavailable(directory_db):

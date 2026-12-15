@@ -4,9 +4,11 @@ Mounted by main.py under /api/v1 with the same auth middleware, so every route
 here is protected exactly like the existing ones. No existing route is changed.
 """
 import logging
+import os
+import secrets
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Header
 from fastapi.responses import Response
 
 from app.models.schemas import (
@@ -14,7 +16,8 @@ from app.models.schemas import (
     ManualLinkRequest,
     ReviewApplyRequest,
 )
-from app.services import analytics, batch, db, extras_db, rate_limit, review
+from app.services import analytics, batch, db, extras_db, rate_limit, review, vfstr_authors
+from app.core.config import settings
 
 logger = logging.getLogger('researchpulse.extras')
 
@@ -100,6 +103,24 @@ def export_catalogue():
 
 
 # ------------------------------------------------------------------ batch sync
+
+@router.post('/sync/scheduled')
+def run_scheduled_sync(x_scheduler_secret: str = Header(default='', alias='X-Scheduler-Secret')):
+    if not settings.scheduler_secret:
+        raise HTTPException(503, 'Scheduled synchronization is not configured.')
+    if not secrets.compare_digest(x_scheduler_secret, settings.scheduler_secret):
+        raise HTTPException(403, 'Invalid scheduler secret.')
+
+    try:
+        roster = vfstr_authors.refresh_from_provider(vfstr_authors.OfficialVFSTRCSERosterProvider())
+    except Exception as error:
+        logger.exception('Scheduled VFSTR roster refresh crashed')
+        roster = {'status': 'error', 'error_message': str(error), 'updated': 0}
+
+    outcome = batch.sync_many(actor='external_scheduler', kind='scheduled_sync')
+    return {'status': 'ok' if outcome['status'] == 'ok' and roster['status'] != 'error' else 'partial',
+            'roster': roster,
+            'batch': outcome}
 
 @router.post('/sync/batch')
 def start_batch_sync(request: BatchSyncRequest, background: bool = True):

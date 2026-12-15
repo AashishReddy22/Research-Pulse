@@ -15,6 +15,7 @@ logger = logging.getLogger('researchpulse.batch')
 MAX_BATCH = 500
 STALE_AFTER_HOURS = 24
 _run_lock = threading.Lock()
+_execute_lock = threading.Lock()
 _active = {'running': False, 'run_id': None}
 
 
@@ -40,6 +41,16 @@ def _target_ids(faculty_ids=None, only_with_scholar=False, only_never_synced=Fal
 def sync_many(faculty_ids=None, only_with_scholar=False, only_never_synced=False,
               actor=None, kind='batch_sync'):
     """Synchronise many profiles, recording one sync_run for the whole batch."""
+    if not _execute_lock.acquire(blocking=False):
+        raise RuntimeError('A batch synchronization is already running.')
+    try:
+        return _sync_many_locked(faculty_ids, only_with_scholar, only_never_synced, actor, kind)
+    finally:
+        _execute_lock.release()
+
+
+def _sync_many_locked(faculty_ids=None, only_with_scholar=False, only_never_synced=False,
+                      actor=None, kind='batch_sync'):
     targets = _target_ids(faculty_ids, only_with_scholar, only_never_synced)
     run_id = extras_db.start_sync_run(kind, requested=len(targets), message='Batch synchronization started.')
     started = time.perf_counter()
@@ -48,8 +59,23 @@ def sync_many(faculty_ids=None, only_with_scholar=False, only_never_synced=False
     for faculty_id in targets:
         faculty = db.get_faculty(faculty_id)
         name = faculty['name'] if faculty else faculty_id
+        outcome = None
+        error = None
+        for attempt in range(2):
+            try:
+                outcome = service.sync(faculty_id)
+                error = None
+                if outcome.get('status') != 'error':
+                    break
+            except Exception as sync_error:
+                error = sync_error
+                outcome = None
+                logger.warning('batch sync attempt %s failed for faculty_id=%s: %s', attempt + 1, faculty_id, sync_error)
+            if attempt == 0:
+                time.sleep(1)
         try:
-            outcome = service.sync(faculty_id)
+            if outcome is None:
+                raise error or RuntimeError('Synchronization failed.')
             status = outcome.get('status', 'ok')
             if status == 'ok':
                 succeeded += 1

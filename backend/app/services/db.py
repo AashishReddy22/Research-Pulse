@@ -113,6 +113,17 @@ def init_db():
         for column,definition in metric_additions.items():
             if column not in metric_columns:
                 db.execute(f'ALTER TABLE metrics ADD COLUMN {column} {definition}')
+        db.execute(
+            '''UPDATE vfstr_authors
+               SET source_url=?
+               WHERE verified=1
+                 AND source='Official VFSTR CSE faculty directory'
+                 AND source_url=?''',
+            (
+                'https://vignan.ac.in/departments/deptpeople.php?deptid=sch3_dept1&school=sch3&deptnm=CSE',
+                'https://vignan.ac.in/newvignan/departments/deptpeople.php?deptid=sch3_dept1&deptnm=CSE&school=sch3',
+            ),
+        )
 
 
 def upsert_vfstr_author(data):
@@ -136,7 +147,11 @@ def upsert_vfstr_author(data):
             designation=COALESCE(excluded.designation,vfstr_authors.designation),
             school=COALESCE(excluded.school,vfstr_authors.school),
             campus=COALESCE(excluded.campus,vfstr_authors.campus),
-            research_interests=COALESCE(excluded.research_interests,vfstr_authors.research_interests),
+            research_interests=CASE
+                WHEN excluded.research_interests IS NOT NULL THEN excluded.research_interests
+                WHEN vfstr_authors.research_interests LIKE '%@%' THEN NULL
+                ELSE vfstr_authors.research_interests
+            END,
             photo_url=COALESCE(excluded.photo_url,vfstr_authors.photo_url),
             scopus_author_id=COALESCE(excluded.scopus_author_id,vfstr_authors.scopus_author_id),
             orcid=COALESCE(excluded.orcid,vfstr_authors.orcid),
@@ -317,7 +332,10 @@ def update_faculty_profile(fid, research_interests=None, photo_url=None):
 
 def monthly_metric_history(fid, start_month=None, periods=12):
     from datetime import datetime
-    start=datetime.now(timezone.utc).replace(day=1) if start_month is None else datetime.strptime(start_month,'%Y-%m').replace(tzinfo=timezone.utc)
+    if start_month is None:
+        start=datetime.now(timezone.utc).replace(day=1)
+    else:
+        start=datetime.strptime(start_month,'%Y-%m').replace(tzinfo=timezone.utc)
     months=[]
     cursor=start
     for _ in range(periods):
@@ -350,7 +368,16 @@ def all_faculty_ids():
     with conn() as db: return [r['id'] for r in db.execute('SELECT id FROM faculty ORDER BY updated_at DESC').fetchall()]
 
 def add_metric(fid,m):
+    if m.get('captured_at'):
+        captured_day=str(m['captured_at'])[:10]
+        with conn() as db:
+            latest=db.execute('SELECT * FROM metrics WHERE faculty_id=? AND source=? ORDER BY id DESC LIMIT 1',(fid,m['source'])).fetchone()
+        if latest and str(latest['captured_at'])[:10]==captured_day:
+            same=all(latest[key]==m.get(key) for key in ('citations','h_index','i10_index','publications'))
+            if same:
+                return False
     with conn() as db: db.execute('INSERT INTO metrics(faculty_id,source,citations,h_index,i10_index,publications,captured_at,status) VALUES(?,?,?,?,?,?,?,?)',(fid,m['source'],m.get('citations'),m.get('h_index'),m.get('i10_index'),m.get('publications'),m.get('captured_at',now()),m.get('status','ok')))
+    return True
 
 def latest_metrics(fid):
     with conn() as db:

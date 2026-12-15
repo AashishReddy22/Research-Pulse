@@ -7,7 +7,7 @@ from app.services import db
 
 
 SORT_OPTIONS = {'name_az','name_za','google_scholar_citations','scopus_citations','google_scholar_h_index','scopus_h_index','google_scholar_i10_index','publications','citations','h_index'}
-OFFICIAL_CSE_URL = 'https://vignan.ac.in/newvignan/departments/deptpeople.php?deptid=sch3_dept1&deptnm=CSE&school=sch3'
+OFFICIAL_CSE_URL = 'https://vignan.ac.in/departments/deptpeople.php?deptid=sch3_dept1&school=sch3&deptnm=CSE'
 OFFICIAL_SOURCE_NAME = 'Official VFSTR CSE faculty directory'
 VFSTR_INSTITUTION = "Vignan's Foundation for Science, Technology and Research"
 
@@ -52,6 +52,8 @@ class _FacultyCardParser(HTMLParser):
 
     def handle_endtag(self, tag):
         if tag=='p':
+            if self._capture=='interests':
+                self._card['interests'].append('\n')
             self._capture=None
         if tag=='div':
             if self._card is not None and self._div_depth==self._card_depth:
@@ -62,10 +64,17 @@ class _FacultyCardParser(HTMLParser):
         text=lambda field: re.sub(r'\s+',' ',''.join(self._card[field])).strip()
         name=text('name')
         if name:
+            interests=[]
+            for value in re.split(r'[\n;]+',''.join(self._card['interests'])):
+                value=re.sub(r'(?i)^\s*(?:e-?mail)\s*:\s*','',value).strip()
+                value=re.sub(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}','',value)
+                value=re.sub(r'\s+',' ',value).strip(' ,;:-')
+                if value and value.casefold() not in {interest.casefold() for interest in interests}:
+                    interests.append(value)
             self.records.append({
                 'raw_name':name,
                 'designation':text('designation'),
-                'research_interests':[value.strip() for value in re.split(r'[\n;]+',''.join(self._card['interests'])) if value.strip()],
+                'research_interests':interests,
                 'photo_url':self._card.get('photo_url'),
             })
         else:

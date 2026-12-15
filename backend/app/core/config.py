@@ -99,6 +99,10 @@ class Settings:
         )
     )
 
+    sync_scheduler_enabled = as_bool("SYNC_SCHEDULER_ENABLED", True)
+
+    scheduler_secret = os.getenv("SCHEDULER_SECRET", "")
+
     # Authentication
     auth_required = as_bool(
         "AUTH_REQUIRED",

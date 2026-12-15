@@ -24,14 +24,19 @@ try:
 except OSError:
     logger.warning('File logging unavailable at %s; continuing with console logging only.',_log_file)
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s %(message)s',handlers=_log_handlers)
+logging.getLogger('httpx').setLevel(logging.WARNING)
 
-@asynccontextmanager
 async def periodic_sync():
-    while True:
-        await asyncio.sleep(max(1, settings.sync_interval_hours) * 3600)
-        if not settings.scopus_api_key:
-            continue
+    # Run once at startup, then at the configured cadence.
+    async def run_once():
         try:
+            provider=vfstr_authors.OfficialVFSTRCSERosterProvider()
+            roster=vfstr_authors.refresh_from_provider(provider)
+            if roster['status']=='error':
+                logger.warning('Scheduled VFSTR roster refresh failed: %s', roster['error_message'])
+            else:
+                logger.info('Scheduled VFSTR roster refresh completed: %s updated.', roster['updated'])
+
             outcome=batch.sync_many(actor='scheduler',kind='scheduled_sync')
             if outcome['failed']:
                 logger.warning('Scheduled synchronization finished with %s failure(s) of %s.',outcome['failed'],outcome['requested'])
@@ -39,29 +44,34 @@ async def periodic_sync():
                 logger.info('Scheduled synchronization completed for %s profile(s).',outcome['succeeded'])
         except Exception:
             logger.exception('Scheduled synchronization failed.')
-            try:
-                extras_db.start_sync_run('scheduled_sync',0,message='Scheduled synchronization crashed.')
-            except Exception:
-                pass
+
+    await run_once()
+    while True:
+        await asyncio.sleep(max(1, settings.sync_interval_hours) * 3600)
+        await run_once()
 
 @asynccontextmanager
 async def lifespan(app):
     db.init_db()
-    task=asyncio.create_task(periodic_sync())
-    backup_task=asyncio.create_task(maintenance.periodic_backup())
+    tasks=[]
+    if settings.sync_scheduler_enabled:
+        tasks.append(asyncio.create_task(periodic_sync()))
+        tasks.append(asyncio.create_task(maintenance.periodic_backup()))
+    else:
+        logger.info('Background synchronization and backups are disabled by configuration.')
     try:
         yield
     finally:
-        for pending in (task,backup_task):
+        for pending in tasks:
             pending.cancel()
-        for pending in (task,backup_task):
+        for pending in tasks:
             try: await pending
             except asyncio.CancelledError: pass
 
 db.init_db()
 extras_db.init_extras_db()
 from app.services import batch
-app=FastAPI(title=settings.app_name,version=settings.version,description='Faculty research profiles, citation metrics, publication history and source synchronization.')
+app=FastAPI(title=settings.app_name,version=settings.version,description='Faculty research profiles, citation metrics, publication history and source synchronization.',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=[x.strip() for x in settings.cors_origins.split(',')],allow_credentials=True,allow_methods=['*'],allow_headers=['*'])
 app.include_router(routes_extras.router,prefix='/api/v1')
 
